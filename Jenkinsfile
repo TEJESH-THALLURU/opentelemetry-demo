@@ -29,7 +29,7 @@ pipeline {
         stage('Preflight') {
             steps {
                 script {
-                    env.DEPLOY_SERVER_HOST = (params.SERVER_HOST ?: 'localhost').trim()
+                    env.DEPLOY_SERVER_HOST = (params.SERVER_HOST ?: 'localhost').trim() ?: 'localhost'
                     env.BUILD_FLAGS = params.CLEAN_BUILD ? '--no-cache' : ''
                 }
                 sh '''
@@ -54,7 +54,7 @@ pipeline {
                         df="$2"
                         shift 2
                         echo "=== Building ${IMAGE_NAME}:${DEMO_VERSION}-${svc} (${df}) ==="
-                        docker build ${BUILD_FLAGS} -f "${df}" "$@" -t "${IMAGE_NAME}:${DEMO_VERSION}-${svc}" .
+                        docker build ${BUILD_FLAGS:-} -f "${df}" "$@" -t "${IMAGE_NAME}:${DEMO_VERSION}-${svc}" .
                     }
 
                     build_img accounting "${ACCOUNTING_DOCKERFILE}"
@@ -88,7 +88,7 @@ pipeline {
                     [ -f ./.env.override ] && . ./.env.override
                     set +a
 
-                    PUBLIC_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="http://${DEPLOY_SERVER_HOST}:8080/otlp-http/v1/traces"
+                    PUBLIC_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="http://${DEPLOY_SERVER_HOST:-localhost}:8080/otlp-http/v1/traces"
 
                     run_svc() {
                         name="$1"
