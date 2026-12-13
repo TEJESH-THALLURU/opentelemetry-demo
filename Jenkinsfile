@@ -12,6 +12,11 @@ pipeline {
             defaultValue: 'localhost',
             description: 'Hostname or IP of the Linux server (used for browser telemetry endpoint)'
         )
+        string(
+            name: 'HOST_PORT',
+            defaultValue: '8085',
+            description: 'Host port mapped to frontend-proxy (avoid 8080 if Jenkins runs on 8080)'
+        )
         booleanParam(
             name: 'CLEAN_BUILD',
             defaultValue: false,
@@ -30,11 +35,30 @@ pipeline {
             steps {
                 script {
                     env.DEPLOY_SERVER_HOST = (params.SERVER_HOST ?: 'localhost').trim() ?: 'localhost'
+                    env.DEPLOY_HOST_PORT = (params.HOST_PORT ?: '8085').trim() ?: '8085'
                     env.BUILD_FLAGS = params.CLEAN_BUILD ? '--no-cache' : ''
                 }
                 sh '''
                     set -eu
                     docker version
+                    if ! docker buildx version >/dev/null 2>&1; then
+                        echo "docker buildx plugin not found; installing buildx v0.39.1 into ${HOME}/.docker/cli-plugins..."
+                        arch="$(uname -m)"
+                        case "${arch}" in
+                            x86_64|amd64) buildx_arch="amd64" ;;
+                            aarch64|arm64) buildx_arch="arm64" ;;
+                            *) echo "Unsupported architecture: ${arch}"; exit 1 ;;
+                        esac
+                        mkdir -p "${HOME}/.docker/cli-plugins"
+                        curl -fsSL "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-${buildx_arch}" \
+                            -o "${HOME}/.docker/cli-plugins/docker-buildx"
+                        chmod +x "${HOME}/.docker/cli-plugins/docker-buildx"
+                    fi
+                    docker buildx version
+                    if [ -r /proc/sys/vm/max_map_count ] && [ "$(cat /proc/sys/vm/max_map_count)" -lt 262144 ]; then
+                        sudo -n sysctl -w vm.max_map_count=262144 >/dev/null 2>&1 || \
+                            echo "WARNING: vm.max_map_count is $(cat /proc/sys/vm/max_map_count) (< 262144); OpenSearch may require: sudo sysctl -w vm.max_map_count=262144"
+                    fi
                     docker network inspect opentelemetry-demo >/dev/null 2>&1 || docker network create --driver bridge opentelemetry-demo
                 '''
             }
@@ -44,6 +68,7 @@ pipeline {
             steps {
                 sh '''
                     set -eu
+                    export DOCKER_BUILDKIT=1
                     set -a
                     . ./.env
                     [ -f ./.env.override ] && . ./.env.override
@@ -83,12 +108,13 @@ pipeline {
             steps {
                 sh '''
                     set -eu
+                    export DOCKER_BUILDKIT=1
                     set -a
                     . ./.env
                     [ -f ./.env.override ] && . ./.env.override
                     set +a
 
-                    PUBLIC_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="http://${DEPLOY_SERVER_HOST:-localhost}:8080/otlp-http/v1/traces"
+                    PUBLIC_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="http://${DEPLOY_SERVER_HOST:-localhost}:${DEPLOY_HOST_PORT:-8085}/otlp-http/v1/traces"
 
                     run_svc() {
                         name="$1"
@@ -181,6 +207,7 @@ pipeline {
                         fi
                         if [ "$i" -eq 20 ]; then
                             echo "OpenSearch did not become healthy in time."
+                            docker logs opensearch --tail 30 || true
                             exit 1
                         fi
                         sleep 5
@@ -347,6 +374,7 @@ pipeline {
                         fi
                         if [ "$i" -eq 20 ]; then
                             echo "Kafka did not become ready in time."
+                            docker logs kafka --tail 30 || true
                             exit 1
                         fi
                         sleep 5
@@ -438,7 +466,7 @@ pipeline {
 
                     run_svc frontend-proxy \
                         --memory 65m \
-                        -p "${ENVOY_PORT}:${ENVOY_PORT}" \
+                        -p "${DEPLOY_HOST_PORT:-8085}:${ENVOY_PORT}" \
                         -p 10000:10000 \
                         -e "FRONTEND_PORT=${FRONTEND_PORT}" \
                         -e "FRONTEND_HOST=${FRONTEND_HOST}" \
@@ -472,14 +500,15 @@ pipeline {
                     docker ps --filter "network=opentelemetry-demo" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
                     if command -v curl >/dev/null 2>&1; then
                         for i in $(seq 1 12); do
-                            if curl -fsS http://localhost:8080 >/dev/null 2>&1; then
-                                echo "Frontend proxy is reachable on port 8080."
+                            if curl -fsS "http://localhost:${DEPLOY_HOST_PORT:-8085}" >/dev/null 2>&1; then
+                                echo "Frontend proxy is reachable on port ${DEPLOY_HOST_PORT:-8085}."
                                 exit 0
                             fi
-                            echo "Waiting for frontend proxy on port 8080 (attempt $i/12)..."
+                            echo "Waiting for frontend proxy on port ${DEPLOY_HOST_PORT:-8085} (attempt $i/12)..."
                             sleep 5
                         done
-                        echo "Frontend proxy did not respond on port 8080 in time."
+                        echo "Frontend proxy did not respond on port ${DEPLOY_HOST_PORT:-8085} in time."
+                        docker logs frontend-proxy --tail 30 || true
                         exit 1
                     else
                         echo "curl not found; skipping HTTP health check."
@@ -494,7 +523,7 @@ pipeline {
             sh 'docker ps -a --filter "network=opentelemetry-demo" || true'
         }
         success {
-            echo "All Dockerized services deployed on network opentelemetry-demo. Demo UI: http://${env.DEPLOY_SERVER_HOST}:8080"
+            echo "All Dockerized services deployed on network opentelemetry-demo. Demo UI: http://${env.DEPLOY_SERVER_HOST}:${env.DEPLOY_HOST_PORT}"
         }
     }
 }
